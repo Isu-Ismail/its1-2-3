@@ -474,7 +474,7 @@ func LaunchStealthOverlay(roomID string) {
 
 	// Top Status Header Label
 	staticClass, _ := syscall.UTF16PtrFromString("STATIC")
-	statusTitle, _ := syscall.UTF16PtrFromString(fmt.Sprintf("ctrlv [%s] • Ready (Ctrl+Shift+F | Ctrl+Shift+H)", roomID))
+	statusTitle, _ := syscall.UTF16PtrFromString(fmt.Sprintf("ctrlv [%s] • Ready (S stack | X send | D delete | Z replay | Q hide)", roomID))
 	statusHwnd, _, _ := procCreateWindowExW.Call(
 		0, uintptr(unsafe.Pointer(staticClass)),
 		uintptr(unsafe.Pointer(statusTitle)),
@@ -713,10 +713,10 @@ func ToggleOverlayVisibility() {
 		procShowWindow.Call(overlayHWND, 5) // SW_SHOW
 		procSetWindowPos.Call(overlayHWND, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW)
 		isOverlayHidden = false
-		log.Println("[Stealth Overlay] Overlay window SHOWN via Ctrl+Shift+H")
+		log.Println("[Stealth Overlay] Overlay window SHOWN via Q")
 	} else {
 		procShowWindow.Call(overlayHWND, 0) // SW_HIDE
 		isOverlayHidden = true
-		log.Println("[Stealth Overlay] Overlay window HIDDEN via Ctrl+Shift+H")
+		log.Println("[Stealth Overlay] Overlay window HIDDEN via Q")
 	}
 }

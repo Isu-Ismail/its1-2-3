@@ -11,27 +11,78 @@ import (
 	"time"
 )
 
-// SolveScreenshotDirect calls the configured AI Vision REST API directly with base64 screenshot data
+// SolveScreenshotDirect solves a single screenshot.
 func SolveScreenshotDirect(cfg *AIConfig, b64ImageData string) (string, error) {
+	return SolveScreenshotsDirect(cfg, []string{b64ImageData})
+}
+
+// dataURL ensures a base64 image has a data: prefix.
+func dataURL(b64 string) string {
+	if strings.HasPrefix(b64, "data:") {
+		return b64
+	}
+	return "data:image/jpeg;base64," + b64
+}
+
+// buildImageContent builds OpenAI-style message content: the prompt followed by every image.
+func buildImageContent(prompt string, b64Images []string) []map[string]interface{} {
+	content := []map[string]interface{}{{"type": "text", "text": prompt}}
+	for _, img := range b64Images {
+		content = append(content, map[string]interface{}{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": dataURL(img)},
+		})
+	}
+	return content
+}
+
+// buildGeminiParts builds Gemini parts: the prompt followed by every image.
+func buildGeminiParts(prompt string, b64Images []string) []map[string]interface{} {
+	parts := []map[string]interface{}{{"text": prompt}}
+	for _, img := range b64Images {
+		clean := img
+		mimeType := "image/jpeg"
+		if strings.HasPrefix(clean, "data:") {
+			split := strings.Split(clean, ";base64,")
+			if len(split) == 2 {
+				mimeType = strings.ReplaceAll(split[0], "data:", "")
+				clean = split[1]
+			}
+		}
+		parts = append(parts, map[string]interface{}{
+			"inline_data": map[string]string{"mime_type": mimeType, "data": clean},
+		})
+	}
+	return parts
+}
+
+// SolveScreenshotsDirect sends one or more screenshots (in order) to the configured AI Vision REST API
+// as a single request.
+func SolveScreenshotsDirect(cfg *AIConfig, b64Images []string) (string, error) {
+	if len(b64Images) == 0 {
+		return "", fmt.Errorf("no screenshots to send")
+	}
 	apiKey := strings.TrimSpace(cfg.APIKey)
 	apiKey = strings.ReplaceAll(apiKey, "\"", "")
 	apiKey = strings.ReplaceAll(apiKey, "'", "")
 
-	if apiKey == "" {
+	if apiKey == "" && cfg.Provider != ProviderAntigravity {
 		return "", fmt.Errorf("AI API Key is empty in %s", GetAIConfigPath())
-	}
-
-	fullB64Url := b64ImageData
-	if !strings.HasPrefix(fullB64Url, "data:") {
-		fullB64Url = "data:image/jpeg;base64," + fullB64Url
 	}
 
 	prompt := cfg.CustomPrompt
 	if prompt == "" {
 		prompt = "Solve the coding question or problem shown in this screenshot. Output ONLY clean, working code without explanations or markdown formatting."
 	}
+	if len(b64Images) > 1 {
+		prompt = fmt.Sprintf("The following %d screenshots are consecutive parts of ONE problem, in order. Read them all together. %s", len(b64Images), prompt)
+	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	if cfg.Provider == ProviderAntigravity {
+		return antigravitySolve(cfg, prompt, b64Images)
+	}
+
+	client := &http.Client{Timeout: time.Duration(30+10*len(b64Images)) * time.Second}
 	var generatedText string
 
 	switch cfg.Provider {
@@ -53,10 +104,7 @@ func SolveScreenshotDirect(cfg *AIConfig, b64ImageData string) (string, error) {
 			"messages": []map[string]interface{}{
 				{
 					"role": "user",
-					"content": []map[string]interface{}{
-						{"type": "text", "text": prompt},
-						{"type": "image_url", "image_url": map[string]string{"url": fullB64Url}},
-					},
+					"content": buildImageContent(prompt, b64Images),
 				},
 			},
 		}
@@ -114,10 +162,7 @@ func SolveScreenshotDirect(cfg *AIConfig, b64ImageData string) (string, error) {
 			"messages": []map[string]interface{}{
 				{
 					"role": "user",
-					"content": []map[string]interface{}{
-						{"type": "text", "text": prompt},
-						{"type": "image_url", "image_url": map[string]string{"url": fullB64Url}},
-					},
+					"content": buildImageContent(prompt, b64Images),
 				},
 			},
 		}
@@ -167,10 +212,7 @@ func SolveScreenshotDirect(cfg *AIConfig, b64ImageData string) (string, error) {
 			"messages": []map[string]interface{}{
 				{
 					"role": "user",
-					"content": []map[string]interface{}{
-						{"type": "text", "text": prompt},
-						{"type": "image_url", "image_url": map[string]string{"url": fullB64Url}},
-					},
+					"content": buildImageContent(prompt, b64Images),
 				},
 			},
 		}
@@ -216,29 +258,9 @@ func SolveScreenshotDirect(cfg *AIConfig, b64ImageData string) (string, error) {
 		}
 		endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, apiKey)
 
-		cleanB64 := b64ImageData
-		mimeType := "image/jpeg"
-		if strings.HasPrefix(cleanB64, "data:") {
-			parts := strings.Split(cleanB64, ";base64,")
-			if len(parts) == 2 {
-				mimeType = strings.ReplaceAll(parts[0], "data:", "")
-				cleanB64 = parts[1]
-			}
-		}
-
 		reqBody := map[string]interface{}{
 			"contents": []map[string]interface{}{
-				{
-					"parts": []map[string]interface{}{
-						{"text": prompt},
-						{
-							"inline_data": map[string]string{
-								"mime_type": mimeType,
-								"data":      cleanB64,
-							},
-						},
-					},
-				},
+				{"parts": buildGeminiParts(prompt, b64Images)},
 			},
 		}
 
@@ -284,13 +306,17 @@ func SolveTextDirect(cfg *AIConfig, questionText string) (string, error) {
 	apiKey = strings.ReplaceAll(apiKey, "\"", "")
 	apiKey = strings.ReplaceAll(apiKey, "'", "")
 
-	if apiKey == "" {
+	if apiKey == "" && cfg.Provider != ProviderAntigravity {
 		return "", fmt.Errorf("AI API Key is empty in %s", GetAIConfigPath())
 	}
 
 	userPrompt := cfg.CustomPrompt
 	if userPrompt == "" {
 		userPrompt = "Solve the coding question or problem shown in this text. Output ONLY clean, working code without explanations or markdown formatting."
+	}
+
+	if cfg.Provider == ProviderAntigravity {
+		return antigravitySolve(cfg, userPrompt+"\n\nQuestion Context / Problem Statement:\n"+questionText, nil)
 	}
 
 	fullPrompt := fmt.Sprintf("%s\n\nQuestion Context / Problem Statement:\n%s", userPrompt, questionText)

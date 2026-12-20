@@ -21,9 +21,24 @@ export interface WSState {
   };
 }
 
+// Room IDs are the only secret protecting a room: ~124 bits from the CSPRNG.
+export function generateRoomId(): string {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  let rand = '';
+  for (const b of bytes) rand += chars[b % chars.length];
+  return `ctrlv-${rand}`;
+}
+
 const getStoredRoomId = (): string => {
-  if (typeof window === 'undefined') return 'ctrlv-a8f3b2';
-  return localStorage.getItem('ctrlv_room_id') || 'ctrlv-a8f3b2';
+  if (typeof window === 'undefined') return '';
+  const saved = localStorage.getItem('ctrlv_room_id');
+  // Reject legacy short/guessable IDs (e.g. the old shared default 'ctrlv-a8f3b2')
+  if (saved && /^[A-Za-z0-9_-]{16,64}$/.test(saved)) return saved;
+  const fresh = generateRoomId();
+  localStorage.setItem('ctrlv_room_id', fresh);
+  return fresh;
 };
 
 const getStoredRelayUrl = (): string => {

@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"sync"
 	"time"
 
@@ -21,10 +22,60 @@ type Message struct {
 	SenderID string `json:"sender_id,omitempty"` // Unique ID of sending client instance
 }
 
+// Client is one WebSocket connection. All writes go through a single writePump goroutine
+// (gorilla/websocket allows only one concurrent writer), so a slow client can never block
+// the room and two goroutines never write to the same connection at once.
+type Client struct {
+	conn *websocket.Conn
+	kind string // "browser" or "cli"
+	send chan Message
+}
+
+const (
+	sendQueueSize = 8
+	writeTimeout  = 10 * time.Second
+	pingInterval  = 25 * time.Second
+)
+
+// enqueue queues msg without blocking. A full queue means the client is too slow: drop it.
+// Callers must hold room.mu so the channel cannot be closed concurrently.
+func (c *Client) enqueue(msg Message) {
+	select {
+	case c.send <- msg:
+	default:
+		log.Printf("[Slow Client] Dropping %s client with a full send queue", c.kind)
+		c.conn.Close() // the read loop then fails and unregisters the client
+	}
+}
+
+// writePump is the only goroutine that writes to the connection: queued messages and pings.
+func (c *Client) writePump() {
+	ping := time.NewTicker(pingInterval)
+	defer ping.Stop()
+	defer c.conn.Close()
+	for {
+		select {
+		case msg, ok := <-c.send:
+			if !ok {
+				return // unregistered
+			}
+			c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := c.conn.WriteJSON(msg); err != nil {
+				return
+			}
+		case <-ping.C:
+			c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
 // Room represents a stateful sync room in RAM
 type Room struct {
 	ID            string
-	Clients       map[*websocket.Conn]string // Maps WebSocket connection to Client Type ("browser" or "cli")
+	Clients       map[*Client]struct{}
 	LatestWebText string
 	LatestPCText  string
 	LatestImage   string
@@ -37,21 +88,40 @@ type Hub struct {
 	mu    sync.RWMutex
 }
 
+// Room IDs are the only secret protecting a room, so require long, unguessable IDs.
+// Keep in sync with service/room.go in the CLI.
+const (
+	minRoomIDLen   = 16
+	maxRoomIDLen   = 64
+	maxRooms       = 2000
+	maxClientsRoom = 10
+)
+
+var roomIDRegex = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+func validRoomID(id string) bool {
+	return len(id) >= minRoomIDLen && len(id) <= maxRoomIDLen && roomIDRegex.MatchString(id)
+}
+
 func NewHub() *Hub {
 	return &Hub{
 		rooms: make(map[string]*Room),
 	}
 }
 
+// GetRoom returns the room, creating it if needed. Returns nil when the room limit is reached.
 func (h *Hub) GetRoom(id string) *Room {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	room, exists := h.rooms[id]
 	if !exists {
+		if len(h.rooms) >= maxRooms {
+			return nil
+		}
 		room = &Room{
 			ID:          id,
-			Clients:     make(map[*websocket.Conn]string),
+			Clients:     make(map[*Client]struct{}),
 			LastUpdated: time.Now(),
 		}
 		h.rooms[id] = room
@@ -90,12 +160,11 @@ func (h *Hub) StartCleanupWorker() {
 	}()
 }
 
+// BroadcastStats sends connection counts to every client. Caller must hold r.mu.
 func (r *Room) BroadcastStats() {
-	var deadConns []*websocket.Conn
 	var browsers, clis int
-
-	for _, cType := range r.Clients {
-		if cType == "cli" {
+	for c := range r.Clients {
+		if c.kind == "cli" {
 			clis++
 		} else {
 			browsers++
@@ -107,15 +176,8 @@ func (r *Room) BroadcastStats() {
 		Browsers: browsers,
 		CLIs:     clis,
 	}
-	for client := range r.Clients {
-		if err := client.WriteJSON(statsMsg); err != nil {
-			deadConns = append(deadConns, client)
-		}
-	}
-	if len(deadConns) > 0 {
-		for _, dc := range deadConns {
-			delete(r.Clients, dc)
-		}
+	for c := range r.Clients {
+		c.enqueue(statsMsg)
 	}
 }
 
@@ -132,13 +194,27 @@ func main() {
 	// WebSocket Endpoint: ws://localhost:8080/ws?room=room-123&client=browser|cli
 	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		roomID := r.URL.Query().Get("room")
-		if roomID == "" {
-			roomID = "default-room"
+		if !validRoomID(roomID) {
+			http.Error(w, "invalid or missing room ID (16-64 chars: letters, digits, '-' and '_')", http.StatusBadRequest)
+			return
 		}
 
 		clientType := r.URL.Query().Get("client")
 		if clientType != "cli" {
 			clientType = "browser"
+		}
+
+		room := hub.GetRoom(roomID)
+		if room == nil {
+			http.Error(w, "server is at room capacity, try again later", http.StatusServiceUnavailable)
+			return
+		}
+		room.mu.RLock()
+		full := len(room.Clients) >= maxClientsRoom
+		room.mu.RUnlock()
+		if full {
+			http.Error(w, "room is full", http.StatusTooManyRequests)
+			return
 		}
 
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -157,28 +233,23 @@ func main() {
 			return nil
 		})
 
-		room := hub.GetRoom(roomID)
+		client := &Client{conn: conn, kind: clientType, send: make(chan Message, sendQueueSize)}
+		go client.writePump()
 
 		// Register client connection
 		room.mu.Lock()
-		room.Clients[conn] = clientType
+		room.Clients[client] = struct{}{}
 		room.LastUpdated = time.Now()
 
 		// Push latest room state to the newly connected client
-		if clientType == "cli" {
-			if room.LatestWebText != "" {
-				_ = conn.WriteJSON(Message{Type: "web_exe", RoomID: roomID, Content: room.LatestWebText})
-			}
-		} else {
-			if room.LatestWebText != "" {
-				_ = conn.WriteJSON(Message{Type: "web_exe", RoomID: roomID, Content: room.LatestWebText})
-			}
-			if room.LatestPCText != "" {
-				_ = conn.WriteJSON(Message{Type: "exe_web", RoomID: roomID, Content: room.LatestPCText})
-			}
+		if room.LatestWebText != "" {
+			client.enqueue(Message{Type: "web_exe", RoomID: roomID, Content: room.LatestWebText})
+		}
+		if clientType != "cli" && room.LatestPCText != "" {
+			client.enqueue(Message{Type: "exe_web", RoomID: roomID, Content: room.LatestPCText})
 		}
 		if room.LatestImage != "" {
-			_ = conn.WriteJSON(Message{Type: "image", RoomID: roomID, Content: room.LatestImage})
+			client.enqueue(Message{Type: "image", RoomID: roomID, Content: room.LatestImage})
 		}
 
 		// Broadcast connection stats to all clients in room
@@ -188,20 +259,10 @@ func main() {
 		go func() {
 			time.Sleep(150 * time.Millisecond)
 			room.mu.Lock()
-			room.BroadcastStats()
-			room.mu.Unlock()
-		}()
-
-		// Start Ping Heartbeat Ticker (Pings client every 25 seconds)
-		pingTicker := time.NewTicker(25 * time.Second)
-		defer pingTicker.Stop()
-
-		go func() {
-			for range pingTicker.C {
-				if err := conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(5*time.Second)); err != nil {
-					return
-				}
+			if _, ok := room.Clients[client]; ok {
+				room.BroadcastStats()
 			}
+			room.mu.Unlock()
 		}()
 
 		// Read loop
@@ -228,15 +289,17 @@ func main() {
 				room.LatestImage = msg.Content
 			}
 
-			for client := range room.Clients {
-				_ = client.WriteJSON(msg)
+			for c := range room.Clients {
+				c.enqueue(msg)
 			}
 			room.mu.Unlock()
 		}
 
-		// Unregister client on disconnect & broadcast stats update
+		// Unregister client on disconnect & broadcast stats update.
+		// Closing send (under room.mu) stops the write pump; enqueue never runs after removal.
 		room.mu.Lock()
-		delete(room.Clients, conn)
+		delete(room.Clients, client)
+		close(client.send)
 		room.LastUpdated = time.Now()
 		room.BroadcastStats()
 		room.mu.Unlock()

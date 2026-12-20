@@ -32,7 +32,7 @@ func LoadAIConfig() (*AIConfig, error) {
 	}
 
 	aiCfg := appCfg.ToAIConfig()
-	if strings.TrimSpace(aiCfg.APIKey) == "" {
+	if strings.TrimSpace(aiCfg.APIKey) == "" && aiCfg.Provider != ProviderAntigravity {
 		return aiCfg, fmt.Errorf("API Key is empty in %s. Run 'ctrlv config' to edit your config file", configPath)
 	}
 
@@ -63,6 +63,10 @@ func TestAICredentials(cfg *AIConfig) error {
 	apiKey := strings.TrimSpace(cfg.APIKey)
 	apiKey = strings.ReplaceAll(apiKey, "\"", "")
 	apiKey = strings.ReplaceAll(apiKey, "'", "")
+
+	if cfg.Provider == ProviderAntigravity {
+		return TestAntigravity(cfg)
+	}
 
 	if apiKey == "" {
 		return fmt.Errorf("AI API Key is empty in %s", GetAIConfigPath())

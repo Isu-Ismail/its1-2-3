@@ -10,44 +10,52 @@ import (
 	"time"
 )
 
+// maxBlinkAnswers limits how many answers one response can signal (e.g. blink:2:3:1).
+const maxBlinkAnswers = 10
+
 var (
-	blinkRegex = regexp.MustCompile(`(?i)blink\s*:\s*([1-9]|[a-dA-D])`)
+	// "blink:2" or "blink:2:3:1" (digits 1-9 or letters A-D, colon separated)
+	blinkRegex  = regexp.MustCompile(`(?i)blink\s*:\s*([1-9a-d](?:\s*:\s*[1-9a-d])*)`)
+	optionRegex = regexp.MustCompile(`(?i)^(?:option|choice|answer)?\s*[\(\[]?([1-9]|[a-dA-D])[\)\]]?\.?$`)
 )
 
-// ParseBlinkCount extracts a target blink number from a text response.
-// 1. Searches anywhere in text for "blink:N" or "blink:A" (case-insensitive).
-// 2. Falls back to checking if the trimmed text is a pure single digit (1-9) or option letter (A-D).
-func ParseBlinkCount(text string) (int, bool) {
+// ParseBlinkCounts extracts one blink count per answer from a text response.
+//  1. "blink:N" or "blink:N:M:..." anywhere in the text (case-insensitive); N may be 1-9 or A-D.
+//  2. Fallback: the whole trimmed text is a single digit (1-9) or option letter (A-D), e.g. "3", "(C)".
+func ParseBlinkCounts(text string) ([]int, bool) {
 	clean := strings.TrimSpace(text)
 	if clean == "" {
-		return 0, false
+		return nil, false
 	}
 
-	// 1. Check for embedded "blink:N" or "blink:A" anywhere in the response
-	matches := blinkRegex.FindStringSubmatch(clean)
-	if len(matches) > 1 {
-		val := matches[1]
-		if count, ok := mapOptionToCount(val); ok {
-			return count, true
+	if m := blinkRegex.FindStringSubmatch(clean); len(m) > 1 {
+		var counts []int
+		for _, tok := range strings.Split(m[1], ":") {
+			count, ok := mapOptionToCount(tok)
+			if !ok {
+				return nil, false
+			}
+			counts = append(counts, count)
 		}
+		if len(counts) > maxBlinkAnswers {
+			counts = counts[:maxBlinkAnswers]
+		}
+		return counts, true
 	}
 
-	// 2. Check if the entire response is a standalone number (1-9)
 	if len(clean) == 1 {
 		if count, ok := mapOptionToCount(clean); ok {
-			return count, true
+			return []int{count}, true
 		}
 	}
 
-	// Also check if text is e.g. "Option 3" or "(3)" or "Choice C"
-	optionRegex := regexp.MustCompile(`(?i)^(?:option|choice|answer)?\s*[\(\[]?([1-9]|[a-dA-D])[\)\]]?\.?$`)
 	if m := optionRegex.FindStringSubmatch(clean); len(m) > 1 {
 		if count, ok := mapOptionToCount(m[1]); ok {
-			return count, true
+			return []int{count}, true
 		}
 	}
 
-	return 0, false
+	return nil, false
 }
 
 func mapOptionToCount(token string) (int, bool) {
@@ -79,7 +87,7 @@ func mapOptionToCount(token string) (int, bool) {
 type ledManager struct {
 	mu             sync.Mutex
 	cancel         context.CancelFunc
-	lastCount      int
+	lastCounts     []int
 	lastAnswerText string
 }
 
@@ -87,13 +95,13 @@ var globalLEDMgr = &ledManager{}
 
 // TriggerLEDIfEnabled parses the text and executes the LED alert and blink sequence if an answer is detected.
 func TriggerLEDIfEnabled(text string, choice string) {
-	count, found := ParseBlinkCount(text)
-	if !found || count <= 0 {
+	counts, found := ParseBlinkCounts(text)
+	if !found || len(counts) == 0 {
 		return
 	}
 
 	globalLEDMgr.mu.Lock()
-	globalLEDMgr.lastCount = count
+	globalLEDMgr.lastCounts = counts
 	globalLEDMgr.lastAnswerText = text
 	// Cancel any currently running sequence
 	if globalLEDMgr.cancel != nil {
@@ -105,8 +113,8 @@ func TriggerLEDIfEnabled(text string, choice string) {
 	globalLEDMgr.cancel = cancel
 	globalLEDMgr.mu.Unlock()
 
-	log.Printf("[LED] Answer detected: %d blinks requested (Indicator: %s, Stored in RAM)", count, choice)
-	go executeLEDSequence(ctx, choice, count)
+	log.Printf("[LED] Answer detected: blinks %v (Indicator: %s, Stored in RAM)", counts, choice)
+	go executeLEDSequence(ctx, choice, counts)
 }
 
 // GetLastAnswerRAM retrieves the last stored answer directly from RAM without touching the clipboard.
@@ -116,11 +124,11 @@ func GetLastAnswerRAM() string {
 	return globalLEDMgr.lastAnswerText
 }
 
-// ReplayLEDIfEnabled replays the most recent LED answer sequence (e.g. on Ctrl + Shift + F).
+// ReplayLEDIfEnabled replays the most recent LED answer sequence (e.g. on Z).
 func ReplayLEDIfEnabled(choice string) {
 	globalLEDMgr.mu.Lock()
-	count := globalLEDMgr.lastCount
-	if count <= 0 {
+	counts := globalLEDMgr.lastCounts
+	if len(counts) == 0 {
 		globalLEDMgr.mu.Unlock()
 		log.Println("[LED] No previous answer sequence to replay.")
 		return
@@ -135,17 +143,18 @@ func ReplayLEDIfEnabled(choice string) {
 	globalLEDMgr.cancel = cancel
 	globalLEDMgr.mu.Unlock()
 
-	log.Printf("[LED] Replaying previous answer sequence: %d blinks (Indicator: %s)", count, choice)
-	go executeLEDSequence(ctx, choice, count)
+	log.Printf("[LED] Replaying previous answer sequence: blinks %v (Indicator: %s)", counts, choice)
+	go executeLEDSequence(ctx, choice, counts)
 }
 
 // executeLEDSequence performs the hardware LED sequence:
-// 1. Initial State: Always force OFF.
-// 2. Pre-alert signal: Turn ON for 2.5 seconds, then turn OFF.
-// 3. Pause for 500ms.
-// 4. Blink count phase: Blink ON (400ms) and OFF (400ms) for 'count' times.
-// 5. Final State: Always finish in the OFF state.
-func executeLEDSequence(ctx context.Context, choice string, count int) {
+//  1. Initial State: force OFF.
+//  2. For each answer: one long ON (2.5s, "answer follows"), OFF for 500ms,
+//     then 'count' blinks (ON 400ms / OFF 400ms).
+//  3. Final State: always finish OFF.
+//
+// With several answers (blink:2:3) the next long ON marks the start of the next answer.
+func executeLEDSequence(ctx context.Context, choice string, counts []int) {
 	vk := resolveVKCode(choice)
 
 	sleepOrCancel := func(d time.Duration) bool {
@@ -158,42 +167,41 @@ func executeLEDSequence(ctx context.Context, choice string, count int) {
 		}
 	}
 
-	// 1. Initial State: Always force OFF immediately
 	forceHardwareLEDState(vk, false)
 	if !sleepOrCancel(200 * time.Millisecond) {
 		return
 	}
 
-	// 2. Alert / Arrival Phase: Turn ON for 2.5 seconds to indicate answer arrived
-	forceHardwareLEDState(vk, true)
-	if !sleepOrCancel(2500 * time.Millisecond) {
-		return
-	}
-
-	// Turn OFF after alert
-	forceHardwareLEDState(vk, false)
-	if !sleepOrCancel(500 * time.Millisecond) {
-		return
-	}
-
-	// 3. Blink Phase: Blink 'count' times
-	for i := 1; i <= count; i++ {
-		// Turn ON
+	for _, count := range counts {
+		// Long blink: an answer is about to be shown
 		forceHardwareLEDState(vk, true)
-		if !sleepOrCancel(400 * time.Millisecond) {
+		if !sleepOrCancel(2500 * time.Millisecond) {
+			return
+		}
+		forceHardwareLEDState(vk, false)
+		if !sleepOrCancel(500 * time.Millisecond) {
 			return
 		}
 
-		// Turn OFF
-		forceHardwareLEDState(vk, false)
+		for i := 1; i <= count; i++ {
+			forceHardwareLEDState(vk, true)
+			if !sleepOrCancel(400 * time.Millisecond) {
+				return
+			}
+			forceHardwareLEDState(vk, false)
+			if !sleepOrCancel(400 * time.Millisecond) {
+				return
+			}
+		}
+
+		// Pause so the last blink is clearly separated from the next long blink
 		if !sleepOrCancel(400 * time.Millisecond) {
 			return
 		}
 	}
 
-	// 4. Final State: Guarantee LED is OFF
 	forceHardwareLEDState(vk, false)
-	log.Printf("[LED] Sequence complete: %d blinks finished. LED reset to OFF.", count)
+	log.Printf("[LED] Sequence complete: blinks %v finished. LED reset to OFF.", counts)
 }
 
 // PlayLEDStartupSequence runs a fast 5-blink self-test sequence to confirm hardware LED functionality on launch.
@@ -216,4 +224,3 @@ func PlayLEDStartupSequence(choice string) {
 	forceHardwareLEDState(vk, false)
 	log.Printf("[LED] Startup self-test complete. LED indicator ready and set to OFF.")
 }
-

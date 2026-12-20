@@ -1,6 +1,6 @@
 <script lang="ts">
   import { themeStore, toggleTheme } from '../lib/stores/themeStore';
-  import { wsStore, setRoomId } from '../lib/stores/wsStore';
+  import { wsStore, setRoomId, generateRoomId } from '../lib/stores/wsStore';
   import { activeTabStore, setActiveTab } from '../lib/stores/viewStore';
   import { connectWebSocket, disconnectWebSocket } from '../lib/services/wsService';
 
@@ -33,12 +33,7 @@
   }
 
   function generateRandomRoom() {
-    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-    let rand = '';
-    for (let i = 0; i < 6; i++) {
-      rand += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    const newRoom = `ctrlv-${rand}`;
+    const newRoom = generateRoomId();
     roomIdInput = newRoom;
     setRoomId(newRoom);
     if (isConnected) {

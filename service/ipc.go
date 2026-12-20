@@ -20,7 +20,7 @@ const IPCPort = "45731"
 
 type DaemonState struct {
 	PID       int       `json:"pid"`
-	Mode      string    `json:"mode"` // "firebase" or "standalone"
+	Mode      string    `json:"mode"` // "relay" or "standalone"
 	RoomID    string    `json:"room_id"`
 	Port      string    `json:"port"`
 	StartTime time.Time `json:"start_time"`
@@ -129,7 +129,7 @@ func RemoveStateFile() {
 
 func NewIPCServer(mode string, roomID string, stopChan chan struct{}, onScreenshot func(), onFetchText func(), onSendText func()) *IPCServer {
 	if mode == "" {
-		mode = "firebase"
+		mode = "relay"
 	}
 	state := DaemonState{
 		PID:       os.Getpid(),
@@ -374,7 +374,7 @@ func QueryStatus() {
 
 	modeStr := statusData["mode"]
 	if modeStr == nil || modeStr == "" {
-		modeStr = "firebase"
+		modeStr = "relay"
 	}
 
 	fmt.Println("==================================================")
@@ -390,7 +390,7 @@ func QueryStatus() {
 	}
 	fmt.Printf(" Uptime:      %v\n", statusData["uptime"])
 	fmt.Printf(" Started:     %v\n", statusData["start_time"])
-	fmt.Println(" Hotkeys:     Ctrl+Shift+S (Screenshot) | Ctrl+Shift+T (Send Text) | Ctrl+Shift+F (Fetch)")
+	fmt.Println(" Hotkeys:     S (Stack) | X (Send) | D (Delete Stack) | Z (Replay/Fetch) | Q (Toggle Overlay)")
 	fmt.Println(" CLI Triggers: ctrlv snap (Screenshot)  | ctrlv text (Send Text)   | ctrlv fetch (Fetch)")
 	fmt.Println("==================================================")
 }
@@ -465,7 +465,7 @@ func RequestStop() {
 	RemoveStateFile()
 	modeStr := state.Mode
 	if modeStr == "" {
-		modeStr = "firebase"
+		modeStr = "relay"
 	}
 	fmt.Printf("ctrlv stop: Background daemon (PID %d, Mode: %s) stopped successfully.\n", state.PID, modeStr)
 }
